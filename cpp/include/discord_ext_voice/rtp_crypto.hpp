@@ -1,10 +1,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -41,12 +42,16 @@ public:
 
     std::optional<RtpPacket> decrypt_packet(const uint8_t* data, size_t len) const;
 
+    static bool is_rtcp(const uint8_t* data, size_t len) {
+        return len >= 2 && data[1] >= 200 && data[1] <= 204;
+    }
+
 private:
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     std::array<uint8_t, 32> key_{};
     EncryptionMode mode_ = EncryptionMode::AEAD_XCHACHA20_POLY1305_RTPSIZE;
     bool ready_ = false;
-    uint32_t nonce_counter_ = 0;
+    std::atomic<uint32_t> nonce_counter_{0};
 };
 
 }  // namespace discord_ext_voice

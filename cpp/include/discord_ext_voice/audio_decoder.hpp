@@ -100,10 +100,16 @@ private:
 
     // Decoded/resampled 48 kHz stereo S16 samples awaiting framing.
     std::vector<int16_t> sample_buffer_;
+    size_t sample_read_pos_ = 0;
 
     // Raw PCM queue mode (S16LE bytes).
     std::vector<uint8_t> pcm_input_;
+    size_t pcm_read_pos_ = 0;
     bool pcm_eof_ = false;
+
+    // Reused scratch buffers to avoid per-frame heap allocations.
+    std::vector<int16_t> resample_scratch_;
+    mutable std::vector<uint8_t> opus_scratch_;
 
     OpusEncoder* encoder_ = nullptr;
 };

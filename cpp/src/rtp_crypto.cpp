@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <mutex>
 
 namespace discord_ext_voice {
 namespace {
@@ -79,14 +80,14 @@ void RtpCrypto::set_secret_key(const std::array<uint8_t, 32>& key, EncryptionMod
     if (!ensure_sodium_init()) {
         return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     key_ = key;
     mode_ = mode;
     ready_ = true;
 }
 
 bool RtpCrypto::is_ready() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     return ready_;
 }
 
@@ -99,7 +100,7 @@ std::vector<uint8_t> RtpCrypto::encrypt_packet(uint16_t sequence,
         return {};
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     if (!ready_) {
         return {};
     }
@@ -117,7 +118,7 @@ std::vector<uint8_t> RtpCrypto::encrypt_packet(uint16_t sequence,
     write_be32(output.data() + 4, timestamp);
     write_be32(output.data() + 8, ssrc);
 
-    const uint32_t counter = nonce_counter_++;
+    const uint32_t counter = nonce_counter_.fetch_add(1, std::memory_order_relaxed);
 
     uint8_t nonce[24] = {};
     write_be32(nonce, counter);
@@ -168,7 +169,7 @@ std::optional<RtpPacket> RtpCrypto::decrypt_packet(const uint8_t* data, size_t l
     }
 
     // Ignore RTCP packets.
-    if (data[1] >= 200 && data[1] <= 204) {
+    if (is_rtcp(data, len)) {
         return std::nullopt;
     }
 
@@ -189,7 +190,7 @@ std::optional<RtpPacket> RtpCrypto::decrypt_packet(const uint8_t* data, size_t l
         return std::nullopt;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     if (!ready_) {
         return std::nullopt;
     }

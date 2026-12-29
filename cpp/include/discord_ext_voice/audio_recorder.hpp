@@ -39,6 +39,7 @@ private:
     void write_header(uint32_t data_bytes);
 
     std::FILE* file_ = nullptr;
+    std::vector<char> io_buf_;
     std::string path_;
     uint32_t data_bytes_ = 0;
 };
@@ -82,7 +83,7 @@ private:
     void destroy_decoders_locked();
 
     WavWriter* get_or_create_user_writer_locked(uint64_t key);
-    void write_per_user_locked(uint64_t key, const std::vector<int16_t>& pcm);
+    void write_per_user_locked(uint64_t key, const int16_t* pcm, size_t sample_count);
 
     void mix_available_locked(bool flush);
     void flush_mixed_locked();
@@ -103,7 +104,14 @@ private:
     std::unique_ptr<WavWriter> mixed_writer_;
 
     // Per-user decoded PCM waiting to be aligned and mixed.
-    std::map<uint64_t, std::vector<int16_t>> mix_pending_;
+    struct PendingMixBuffer {
+        std::vector<int16_t> data;
+        size_t offset = 0;
+    };
+    std::map<uint64_t, PendingMixBuffer> mix_pending_;
+
+    // Reused decode buffer for incoming Opus packets.
+    std::vector<int16_t> decode_scratch_;
 
     std::vector<std::string> output_files_;
 };

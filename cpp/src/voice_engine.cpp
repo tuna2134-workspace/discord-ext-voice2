@@ -262,6 +262,12 @@ void VoiceEngine::handle_receive(const boost::system::error_code& ec,
 void VoiceEngine::process_datagram(const uint8_t* data, std::size_t len) {
     packets_received_.fetch_add(1);
 
+    // Skip RTCP packets early so they do not acquire crypto locks or count as
+    // decrypt errors.
+    if (len >= 2 && data[1] >= 200 && data[1] <= 204) {
+        return;
+    }
+
     auto pkt = rtp_crypto_.decrypt_packet(data, len);
     if (!pkt) {
         decrypt_errors_.fetch_add(1);

@@ -308,13 +308,19 @@ void VoiceWebSocket::do_read() {
             is_binary = ws_plain_->got_binary();
         }
 
-        std::string payload = boost::beast::buffers_to_string(read_buffer_.data());
-        read_buffer_.consume(read_buffer_.size());
-
         if (is_binary) {
-            std::vector<uint8_t> bytes(payload.begin(), payload.end());
+            const size_t size = read_buffer_.size();
+            std::vector<uint8_t> bytes(size);
+            if (size > 0) {
+                boost::asio::buffer_copy(boost::asio::buffer(bytes),
+                                         read_buffer_.data());
+            }
+            read_buffer_.consume(size);
             invoke_binary(std::move(bytes));
         } else {
+            std::string payload =
+                boost::beast::buffers_to_string(read_buffer_.data());
+            read_buffer_.consume(read_buffer_.size());
             invoke_text(std::move(payload));
         }
 

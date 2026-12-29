@@ -112,7 +112,9 @@ void AudioSourceDecoder::close_locked() {
     pcm_mode_ = false;
     is_open_ = false;
     sample_buffer_.clear();
+    sample_read_pos_ = 0;
     pcm_input_.clear();
+    pcm_read_pos_ = 0;
 }
 
 void AudioSourceDecoder::close() {
@@ -272,9 +274,9 @@ void AudioSourceDecoder::append_decoded_frame_locked(const AVFrame* frame) {
         return;
     }
 
-    std::vector<int16_t> converted_pcm(
-        static_cast<size_t>(out_capacity) * static_cast<size_t>(CHANNELS));
-    uint8_t* out_ptr = reinterpret_cast<uint8_t*>(converted_pcm.data());
+    resample_scratch_.resize(static_cast<size_t>(out_capacity) *
+                             static_cast<size_t>(CHANNELS));
+    uint8_t* out_ptr = reinterpret_cast<uint8_t*>(resample_scratch_.data());
 
     int converted = swr_convert(swr_,
                                 &out_ptr,
@@ -288,8 +290,8 @@ void AudioSourceDecoder::append_decoded_frame_locked(const AVFrame* frame) {
     const size_t sample_count =
         static_cast<size_t>(converted) * static_cast<size_t>(CHANNELS);
     sample_buffer_.insert(sample_buffer_.end(),
-                          converted_pcm.begin(),
-                          converted_pcm.begin() + static_cast<std::ptrdiff_t>(sample_count));
+                          resample_scratch_.begin(),
+                          resample_scratch_.begin() + static_cast<std::ptrdiff_t>(sample_count));
 }
 
 void AudioSourceDecoder::flush_resampler_locked() {
@@ -299,9 +301,9 @@ void AudioSourceDecoder::flush_resampler_locked() {
 
     for (;;) {
         constexpr int kFlushFrames = 256;
-        std::vector<int16_t> converted_pcm(
-            static_cast<size_t>(kFlushFrames) * static_cast<size_t>(CHANNELS));
-        uint8_t* out_ptr = reinterpret_cast<uint8_t*>(converted_pcm.data());
+        resample_scratch_.resize(static_cast<size_t>(kFlushFrames) *
+                                 static_cast<size_t>(CHANNELS));
+        uint8_t* out_ptr = reinterpret_cast<uint8_t*>(resample_scratch_.data());
         int converted = swr_convert(swr_, &out_ptr, kFlushFrames, nullptr, 0);
         if (converted <= 0) {
             break;
@@ -309,8 +311,8 @@ void AudioSourceDecoder::flush_resampler_locked() {
         const size_t sample_count =
             static_cast<size_t>(converted) * static_cast<size_t>(CHANNELS);
         sample_buffer_.insert(sample_buffer_.end(),
-                              converted_pcm.begin(),
-                              converted_pcm.begin() + static_cast<std::ptrdiff_t>(sample_count));
+                              resample_scratch_.begin(),
+                              resample_scratch_.begin() + static_cast<std::ptrdiff_t>(sample_count));
     }
 }
 
@@ -319,17 +321,30 @@ std::optional<std::vector<int16_t>> AudioSourceDecoder::read_pcm_frame_locked() 
         return std::nullopt;
     }
 
+    auto sample_available = [this]() {
+        return sample_buffer_.size() - sample_read_pos_;
+    };
+
     auto pop_frame = [this](bool pad_partial) -> std::optional<std::vector<int16_t>> {
-        if (sample_buffer_.empty()) {
+        const size_t available_now = sample_buffer_.size() - sample_read_pos_;
+        if (available_now == 0) {
             return std::nullopt;
         }
         std::vector<int16_t> frame(kFrameSamples, 0);
-        const size_t available = std::min(sample_buffer_.size(), kFrameSamples);
-        std::copy_n(sample_buffer_.begin(),
+        const size_t available = std::min(available_now, kFrameSamples);
+        std::copy_n(sample_buffer_.begin() + static_cast<std::ptrdiff_t>(sample_read_pos_),
                     static_cast<std::ptrdiff_t>(available),
                     frame.begin());
-        sample_buffer_.erase(sample_buffer_.begin(),
-                             sample_buffer_.begin() + static_cast<std::ptrdiff_t>(available));
+        sample_read_pos_ += available;
+        if (sample_read_pos_ >= sample_buffer_.size()) {
+            sample_buffer_.clear();
+            sample_read_pos_ = 0;
+        } else if (sample_read_pos_ >= 4096) {
+            sample_buffer_.erase(
+                sample_buffer_.begin(),
+                sample_buffer_.begin() + static_cast<std::ptrdiff_t>(sample_read_pos_));
+            sample_read_pos_ = 0;
+        }
         if (available < kFrameSamples && !pad_partial) {
             // Should not happen: caller only requests a partial frame at EOF.
             return std::nullopt;
@@ -338,12 +353,13 @@ std::optional<std::vector<int16_t>> AudioSourceDecoder::read_pcm_frame_locked() 
     };
 
     if (pcm_mode_) {
-        while (sample_buffer_.size() < kFrameSamples) {
-            if (pcm_input_.empty()) {
+        while (sample_available() < kFrameSamples) {
+            const size_t pcm_available = pcm_input_.size() - pcm_read_pos_;
+            if (pcm_available == 0) {
                 break;
             }
-            const size_t needed_samples = kFrameSamples - sample_buffer_.size();
-            size_t take_bytes = std::min(pcm_input_.size(), needed_samples * 2);
+            const size_t needed_samples = kFrameSamples - sample_available();
+            size_t take_bytes = std::min(pcm_available, needed_samples * 2);
             take_bytes -= take_bytes % 2;
             if (take_bytes == 0) {
                 break;
@@ -353,26 +369,35 @@ std::optional<std::vector<int16_t>> AudioSourceDecoder::read_pcm_frame_locked() 
             const size_t old_size = sample_buffer_.size();
             sample_buffer_.resize(old_size + samples_to_add);
             for (size_t i = 0; i < samples_to_add; ++i) {
-                const uint16_t lo = pcm_input_[i * 2];
-                const uint16_t hi = pcm_input_[i * 2 + 1];
+                const size_t pcm_index = pcm_read_pos_ + i * 2;
+                const uint16_t lo = pcm_input_[pcm_index];
+                const uint16_t hi = pcm_input_[pcm_index + 1];
                 const uint16_t raw = static_cast<uint16_t>(lo | (hi << 8));
                 sample_buffer_[old_size + i] = static_cast<int16_t>(raw);
             }
-            pcm_input_.erase(pcm_input_.begin(),
-                             pcm_input_.begin() + static_cast<std::ptrdiff_t>(take_bytes));
+            pcm_read_pos_ += take_bytes;
+            if (pcm_read_pos_ >= pcm_input_.size()) {
+                pcm_input_.clear();
+                pcm_read_pos_ = 0;
+            } else if (pcm_read_pos_ >= 4096) {
+                pcm_input_.erase(
+                    pcm_input_.begin(),
+                    pcm_input_.begin() + static_cast<std::ptrdiff_t>(pcm_read_pos_));
+                pcm_read_pos_ = 0;
+            }
         }
 
-        if (sample_buffer_.size() >= kFrameSamples) {
+        if (sample_available() >= kFrameSamples) {
             return pop_frame(true);
         }
-        if (pcm_eof_ && !sample_buffer_.empty()) {
+        if (pcm_eof_ && sample_available() > 0) {
             return pop_frame(true);
         }
         return std::nullopt;
     }
 
     // FFmpeg-backed source.
-    while (sample_buffer_.size() < kFrameSamples && !source_eof_) {
+    while (sample_available() < kFrameSamples && !source_eof_) {
         if (!fmt_ctx_ || !codec_ctx_ || !pkt_ || !frame_) {
             source_eof_ = true;
             break;
@@ -409,16 +434,16 @@ std::optional<std::vector<int16_t>> AudioSourceDecoder::read_pcm_frame_locked() 
             av_frame_unref(frame_);
         }
 
-        if (reached_decoder_eof || (demux_eof_ && sample_buffer_.size() < kFrameSamples)) {
+        if (reached_decoder_eof || (demux_eof_ && sample_available() < kFrameSamples)) {
             flush_resampler_locked();
             source_eof_ = true;
         }
     }
 
-    if (sample_buffer_.size() >= kFrameSamples) {
+    if (sample_available() >= kFrameSamples) {
         return pop_frame(false);
     }
-    if (source_eof_ && !sample_buffer_.empty()) {
+    if (source_eof_ && sample_available() > 0) {
         return pop_frame(true);
     }
     return std::nullopt;
@@ -436,18 +461,22 @@ std::optional<std::vector<uint8_t>> AudioSourceDecoder::encode_pcm_locked(
         return std::nullopt;
     }
 
-    std::vector<uint8_t> packet(4096);
+    constexpr size_t kOpusScratchSize = 4096;
+    if (opus_scratch_.size() != kOpusScratchSize) {
+        opus_scratch_.resize(kOpusScratchSize);
+    }
     const opus_int32 encoded = opus_encode(
         encoder_,
         pcm,
         static_cast<int>(samples_per_channel),
-        packet.data(),
-        static_cast<opus_int32>(packet.size()));
+        opus_scratch_.data(),
+        static_cast<opus_int32>(opus_scratch_.size()));
     if (encoded < 0) {
         return std::nullopt;
     }
-    packet.resize(static_cast<size_t>(encoded));
-    return packet;
+    return std::vector<uint8_t>(
+        opus_scratch_.begin(),
+        opus_scratch_.begin() + static_cast<std::ptrdiff_t>(encoded));
 }
 
 std::optional<std::vector<uint8_t>> AudioSourceDecoder::encode_pcm_to_opus(
@@ -502,6 +531,8 @@ bool AudioSourceDecoder::seek_ms(int64_t position_ms) {
         opus_encoder_ctl(encoder_, OPUS_RESET_STATE);
     }
     sample_buffer_.clear();
+    sample_read_pos_ = 0;
+    pcm_read_pos_ = 0;
     demux_eof_ = false;
     source_eof_ = false;
     if (pkt_) {

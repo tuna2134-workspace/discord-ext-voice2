@@ -74,6 +74,8 @@ bool WavWriter::open(const std::string& path) {
     file_ = file;
     path_ = path;
     data_bytes_ = 0;
+    io_buf_.resize(65536);
+    std::setvbuf(file_, io_buf_.data(), _IOFBF, io_buf_.size());
     write_header(0);
     if (std::ferror(file_)) {
         std::fclose(file_);
@@ -248,13 +250,13 @@ WavWriter* AudioRecorder::get_or_create_user_writer_locked(uint64_t key) {
     return raw;
 }
 
-void AudioRecorder::write_per_user_locked(uint64_t key, const std::vector<int16_t>& pcm) {
-    if (pcm.empty()) {
+void AudioRecorder::write_per_user_locked(uint64_t key, const int16_t* pcm, size_t sample_count) {
+    if (!pcm || sample_count == 0) {
         return;
     }
     WavWriter* writer = get_or_create_user_writer_locked(key);
     if (writer) {
-        writer->write(pcm.data(), pcm.size());
+        writer->write(pcm, sample_count);
     }
 }
 
@@ -268,7 +270,7 @@ void AudioRecorder::mix_available_locked(bool flush) {
 
     for (;;) {
         for (auto it = mix_pending_.begin(); it != mix_pending_.end();) {
-            if (it->second.empty()) {
+            if (it->second.data.size() - it->second.offset == 0) {
                 it = mix_pending_.erase(it);
             } else {
                 ++it;
@@ -281,7 +283,7 @@ void AudioRecorder::mix_available_locked(bool flush) {
         if (!flush) {
             bool all_have_frame = true;
             for (const auto& entry : mix_pending_) {
-                if (entry.second.size() < kFrameSamples) {
+                if (entry.second.data.size() - entry.second.offset < kFrameSamples) {
                     all_have_frame = false;
                     break;
                 }
@@ -295,7 +297,8 @@ void AudioRecorder::mix_available_locked(bool flush) {
         if (flush) {
             size_t max_pending = 0;
             for (const auto& entry : mix_pending_) {
-                max_pending = std::max(max_pending, entry.second.size());
+                const size_t available = entry.second.data.size() - entry.second.offset;
+                max_pending = std::max(max_pending, available);
             }
             chunk = std::min(kFrameSamples, max_pending);
         }
@@ -305,10 +308,11 @@ void AudioRecorder::mix_available_locked(bool flush) {
 
         std::vector<int32_t> accumulator(chunk, 0);
         for (const auto& entry : mix_pending_) {
-            const std::vector<int16_t>& buffer = entry.second;
-            const size_t count = std::min(chunk, buffer.size());
+            const PendingMixBuffer& buffer = entry.second;
+            const size_t available = buffer.data.size() - buffer.offset;
+            const size_t count = std::min(chunk, available);
             for (size_t i = 0; i < count; ++i) {
-                accumulator[i] += static_cast<int32_t>(buffer[i]);
+                accumulator[i] += static_cast<int32_t>(buffer.data[buffer.offset + i]);
             }
         }
 
@@ -320,10 +324,19 @@ void AudioRecorder::mix_available_locked(bool flush) {
         mixed_writer_->write(mixed.data(), mixed.size());
 
         for (auto& entry : mix_pending_) {
-            std::vector<int16_t>& buffer = entry.second;
-            const size_t count = std::min(chunk, buffer.size());
-            buffer.erase(buffer.begin(),
-                         buffer.begin() + static_cast<std::ptrdiff_t>(count));
+            PendingMixBuffer& buffer = entry.second;
+            const size_t available = buffer.data.size() - buffer.offset;
+            const size_t count = std::min(chunk, available);
+            buffer.offset += count;
+            if (buffer.offset >= buffer.data.size()) {
+                buffer.data.clear();
+                buffer.offset = 0;
+            } else if (buffer.offset >= 4096) {
+                buffer.data.erase(
+                    buffer.data.begin(),
+                    buffer.data.begin() + static_cast<std::ptrdiff_t>(buffer.offset));
+                buffer.offset = 0;
+            }
         }
     }
 }
@@ -365,34 +378,42 @@ void AudioRecorder::push_opus_packet(uint64_t user_id,
             return;
         }
 
-        std::vector<int16_t> pcm(kMaxDecodedSamples, 0);
+        if (decode_scratch_.size() < kMaxDecodedSamples) {
+            decode_scratch_.resize(kMaxDecodedSamples);
+        }
         const int decoded_per_channel = opus_decode(
             decoder,
             opus_data,
             static_cast<opus_int32>(len),
-            pcm.data(),
+            decode_scratch_.data(),
             kMaxOpusFrameSamples,
             0);
         if (decoded_per_channel <= 0) {
             return;
         }
 
-        pcm.resize(static_cast<size_t>(decoded_per_channel) * kChannels);
+        const size_t decoded_samples =
+            static_cast<size_t>(decoded_per_channel) * kChannels;
 
         if (recording_) {
             if (per_user_enabled_) {
-                write_per_user_locked(key, pcm);
+                write_per_user_locked(key, decode_scratch_.data(), decoded_samples);
             }
             if (mixed_enabled_ && mixed_writer_ && mixed_writer_->is_open()) {
                 auto& pending = mix_pending_[key];
-                pending.insert(pending.end(), pcm.begin(), pcm.end());
+                pending.data.insert(pending.data.end(),
+                                    decode_scratch_.begin(),
+                                    decode_scratch_.begin() +
+                                        static_cast<std::ptrdiff_t>(decoded_samples));
                 mix_available_locked(false);
             }
         }
 
         if (callback_) {
             callback_copy = callback_;
-            callback_pcm = pcm;
+            callback_pcm.assign(
+                decode_scratch_.begin(),
+                decode_scratch_.begin() + static_cast<std::ptrdiff_t>(decoded_samples));
             invoke_callback = true;
         }
     }
