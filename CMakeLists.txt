@@ -9,7 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Boost REQUIRED CONFIG)
+find_package(Boost REQUIRED CONFIG COMPONENTS json)
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 
@@ -46,6 +46,7 @@ set(CPP_SOURCES
     cpp/src/audio_recorder.cpp
     cpp/src/voice_engine.cpp
     cpp/src/voice_websocket.cpp
+    cpp/src/voice_gateway.cpp
     cpp/src/bindings.cpp
 )
 
@@ -58,6 +59,7 @@ target_include_directories(_native PRIVATE
 
 target_link_libraries(_native PRIVATE
     Boost::headers
+    Boost::json
     OpenSSL::SSL
     OpenSSL::Crypto
     Threads::Threads

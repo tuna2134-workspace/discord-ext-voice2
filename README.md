@@ -4,9 +4,9 @@ Pybind11 + FFmpeg (`libavformat`/`libavcodec`/`libavutil`/`libswresample`) + Boo
 
 ## 主な特徴
 
-- **ネイティブ WebSocket (Boost.Beast + OpenSSL `libssl`)**:
-  - `aiohttp` に依存せず、C++ 側で TLS (SNI・証明書検証) / WebSocket ハンドシェイクおよび非同期テキスト・バイナリ送受信キューを実装
-- **Discord Voice Gateway v8 + DAVE (E2EE) 対応**: Discord 公式 C++ ライブラリ `libdave` を統合し、MLS ハンドシェイク（Op 21–31）および音声フレームの E2EE 暗号化・復号に対応。
+- **完全 C++ ネイティブ Voice Gateway v8 + WebSocket (Boost.Beast + Boost.JSON + OpenSSL `libssl`)**:
+  - `aiohttp` や Python 側ゲートウェイ実装を一切持たず、C++ 側で TLS (SNI・証明書検証) / WebSocket・Heartbeat・JSON/Binary ディスパッチ・UDP IP Discovery 連携・DAVE MLS 遷移（Op 21–31）までを完結
+- **Discord DAVE (E2EE) 対応**: Discord 公式 C++ ライブラリ `libdave` を統合し、MLS ハンドシェイクおよび音声フレームの E2EE 暗号化・復号に対応。
 - **ネイティブ UDP トランスポート (Boost.Asio + libsodium)**:
   - Discord 74-byte IP Discovery
   - `aead_xchacha20_poly1305_rtpsize` / `aead_aes256_gcm_rtpsize` の AEAD 暗号化・復号（RTP 拡張ヘッダ・パディング・RTCP フィルタリング対応）

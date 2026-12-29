@@ -7,7 +7,6 @@ implementation backed by the ``discord_ext_voice._native`` pybind11 extension.
 from __future__ import annotations
 
 from . import _native
-from .gateway import VoiceGateway
 from .protocol import NativeVoiceClient
 from .sinks import (
     AudioSink,
@@ -18,6 +17,7 @@ from .sinks import (
 )
 from .sources import AudioSource, FileSource, PCMSource, URLSource
 
+VoiceGateway = _native.VoiceGateway
 VoiceWebSocket = _native.VoiceWebSocket
 
 __version__ = "0.1.0"

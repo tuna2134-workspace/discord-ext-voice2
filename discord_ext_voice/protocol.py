@@ -11,11 +11,12 @@ from typing import Any, Callable, Coroutine, Optional
 import discord
 
 from . import _native
-from .gateway import VoiceGateway
 from .sinks import AudioSink
 from .sources import AudioSource, FileSource
 
 logger = logging.getLogger(__name__)
+
+VoiceGateway = _native.VoiceGateway
 
 AfterCallback = Callable[[Optional[str]], Any]
 
@@ -130,24 +131,25 @@ class NativeVoiceClient(discord.VoiceProtocol):
         self._engine.set_speaking_callback(self._on_speaking)
 
         gateway = VoiceGateway(
-            client=self.client,
-            engine=self._engine,
-            server_id=guild.id,
-            user_id=self._self_user_id,
-            channel_id=self.channel.id,
-            session_id=self._session_id,
-            token=self._token,
-            endpoint=self._endpoint,
+            self._engine,
+            guild.id,
+            self._self_user_id,
+            self.channel.id,
+            self._session_id,
+            self._token,
+            self._endpoint,
         )
         self._gateway = gateway
         try:
-            await gateway.connect()
+            await loop.run_in_executor(None, gateway.connect)
             remaining = deadline - loop.time()
-            await gateway.wait_ready(timeout=max(0.0, remaining))
+            await loop.run_in_executor(
+                None, gateway.wait_ready, max(0.0, remaining)
+            )
         except BaseException:
             self._gateway = None
             with contextlib.suppress(Exception):
-                await gateway.close()
+                await self._close_gateway(gateway, loop)
             with contextlib.suppress(Exception):
                 self._engine.disconnect()
             raise
@@ -171,7 +173,7 @@ class NativeVoiceClient(discord.VoiceProtocol):
         self._gateway = None
         if gateway is not None:
             with contextlib.suppress(Exception):
-                await gateway.close()
+                await self._close_gateway(gateway, asyncio.get_running_loop())
 
         with contextlib.suppress(Exception):
             engine.disconnect()
@@ -213,20 +215,38 @@ class NativeVoiceClient(discord.VoiceProtocol):
         if exc is not None:
             logger.debug("Voice background task failed", exc_info=exc)
 
-    def _on_speaking(self, speaking: bool) -> None:
-        loop = self._loop
-        if loop is None or loop.is_closed():
+    @staticmethod
+    async def _close_gateway(gateway: Any, loop: asyncio.AbstractEventLoop) -> None:
+        close = gateway.close
+        if inspect.iscoroutinefunction(close):
+            await close()
             return
-        try:
-            loop.call_soon_threadsafe(self._handle_speaking_on_loop, bool(speaking))
-        except RuntimeError:
-            pass
+        result = await loop.run_in_executor(None, close)
+        if inspect.isawaitable(result):
+            await result
 
-    def _handle_speaking_on_loop(self, speaking: bool) -> None:
+    def _on_speaking(self, speaking: bool) -> None:
         gateway = self._gateway
         if gateway is None or gateway.closed or not gateway.ssrc:
             return
-        self._spawn(gateway.send_speaking(speaking, gateway.ssrc))
+        try:
+            result = gateway.send_speaking(bool(speaking))
+        except Exception:
+            logger.debug("Failed to send speaking update", exc_info=True)
+            return
+        if inspect.isawaitable(result):
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._spawn, result)
+                except RuntimeError:
+                    close = getattr(result, "close", None)
+                    if close is not None:
+                        close()
+            else:
+                close = getattr(result, "close", None)
+                if close is not None:
+                    close()
 
     def _dispatch_finished(self, generation: int, error: Optional[str]) -> None:
         if generation != self._playback_generation:

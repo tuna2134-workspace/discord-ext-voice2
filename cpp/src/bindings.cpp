@@ -19,6 +19,7 @@
 #include "discord_ext_voice/audio_decoder.hpp"
 #include "discord_ext_voice/audio_recorder.hpp"
 #include "discord_ext_voice/voice_engine.hpp"
+#include "discord_ext_voice/voice_gateway.hpp"
 #include "discord_ext_voice/voice_websocket.hpp"
 
 namespace py = pybind11;
@@ -682,6 +683,52 @@ PYBIND11_MODULE(_native, m) {
                  result["decrypt_errors"] = stats.decrypt_errors;
                  return result;
              });
+
+    py::class_<VoiceGateway>(m, "VoiceGateway")
+        .def(py::init<VoiceEngine&, uint64_t, uint64_t, uint64_t, std::string,
+                      std::string, std::string, bool, std::string>(),
+             py::arg("engine"), py::arg("server_id"), py::arg("user_id"),
+             py::arg("channel_id"), py::arg("session_id"), py::arg("token"),
+             py::arg("endpoint"), py::arg("verify_ssl") = true,
+             py::arg("ca_file") = "",
+             py::keep_alive<1, 2>())
+        .def("connect",
+             [](VoiceGateway& self) {
+                 py::gil_scoped_release release;
+                 self.connect();
+             })
+        .def("wait_ready",
+             [](VoiceGateway& self, double timeout) {
+                 py::gil_scoped_release release;
+                 self.wait_ready(timeout);
+             },
+             py::arg("timeout") = 30.0)
+        .def("close",
+             [](VoiceGateway& self) {
+                 py::gil_scoped_release release;
+                 self.close();
+             })
+        .def("send_speaking",
+             [](VoiceGateway& self, bool speaking) {
+                 py::gil_scoped_release release;
+                 self.send_speaking(speaking);
+             },
+             py::arg("speaking"))
+        .def("send_speaking",
+             [](VoiceGateway& self, bool speaking, uint32_t ssrc) {
+                 py::gil_scoped_release release;
+                 self.send_speaking(speaking, ssrc);
+             },
+             py::arg("speaking"), py::arg("ssrc"))
+        .def_property_readonly("ready", &VoiceGateway::is_ready)
+        .def_property_readonly("closed", &VoiceGateway::is_closed)
+        .def_property_readonly("latency", &VoiceGateway::latency)
+        .def_property_readonly("ssrc", &VoiceGateway::ssrc)
+        .def_property_readonly("seq", &VoiceGateway::seq)
+        .def_property_readonly("encryption_mode",
+                               &VoiceGateway::encryption_mode)
+        .def_property_readonly("dave_protocol_version",
+                               &VoiceGateway::dave_protocol_version);
 
     py::class_<VoiceWebSocket>(m, "VoiceWebSocket")
         .def(py::init<>())

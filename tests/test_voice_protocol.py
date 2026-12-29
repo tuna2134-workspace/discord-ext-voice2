@@ -1,10 +1,18 @@
-"""Tests for the voice protocol, gateway dispatch, sources, and sinks."""
+"""Tests for the voice protocol, native gateway integration, sources, and sinks."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import hashlib
 import json
+import socket
+import ssl
 import struct
+import subprocess
+import threading
+import time
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -22,8 +30,8 @@ from discord_ext_voice import (
     PerUserWaveSink,
     URLSource,
     VoiceGateway,
+    _native,
 )
-from discord_ext_voice import gateway as gateway_module
 from discord_ext_voice import protocol as protocol_module
 
 
@@ -151,8 +159,27 @@ def voice_env(monkeypatch):
     gateways = []
 
     class FakeGateway:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+        def __init__(
+            self,
+            engine,
+            server_id,
+            user_id,
+            channel_id,
+            session_id,
+            token,
+            endpoint,
+            verify_ssl=True,
+            ca_file="",
+        ):
+            self.engine = engine
+            self.server_id = server_id
+            self.user_id = user_id
+            self.channel_id = channel_id
+            self.session_id = session_id
+            self.token = token
+            self.endpoint = endpoint
+            self.verify_ssl = verify_ssl
+            self.ca_file = ca_file
             self.closed = False
             self.ssrc = 4321
             self.latency = 0.125
@@ -161,18 +188,20 @@ def voice_env(monkeypatch):
             self.speaking_calls: list[tuple[bool, int]] = []
             gateways.append(self)
 
-        async def connect(self):
+        def connect(self):
             self.connected = True
 
-        async def wait_ready(self, timeout=None):
+        def wait_ready(self, timeout=None):
             self.ready = True
             self.wait_timeout = timeout
 
-        async def close(self):
+        def close(self):
             self.closed = True
 
-        async def send_speaking(self, speaking, ssrc):
-            self.speaking_calls.append((speaking, ssrc))
+        def send_speaking(self, speaking, ssrc=None):
+            if ssrc is None:
+                ssrc = self.ssrc
+            self.speaking_calls.append((bool(speaking), ssrc))
 
     monkeypatch.setattr(
         protocol_module,
@@ -224,14 +253,13 @@ async def test_native_voice_client_connect_speaking_and_disconnect(voice_env):
 
     assert len(env.gateways) == 1
     gateway = env.gateways[0]
-    assert gateway.kwargs["client"] is env.client
-    assert gateway.kwargs["engine"] is env.engine
-    assert gateway.kwargs["server_id"] == 111
-    assert gateway.kwargs["user_id"] == 555
-    assert gateway.kwargs["channel_id"] == 222
-    assert gateway.kwargs["session_id"] == "session-1"
-    assert gateway.kwargs["token"] == "token-1"
-    assert gateway.kwargs["endpoint"] == "voice.example.test"
+    assert gateway.engine is env.engine
+    assert gateway.server_id == 111
+    assert gateway.user_id == 555
+    assert gateway.channel_id == 222
+    assert gateway.session_id == "session-1"
+    assert gateway.token == "token-1"
+    assert gateway.endpoint == "voice.example.test"
     assert gateway.connected and gateway.ready
     assert voice._gateway is gateway
     assert env.engine.speaking_callback is not None
@@ -329,269 +357,549 @@ async def test_native_voice_client_playback_controls_and_recording(voice_env):
 
 
 # ---------------------------------------------------------------------------
-# VoiceGateway opcode dispatch
+# Native VoiceGateway loopback integration
 # ---------------------------------------------------------------------------
 
-
-class FakeWebSocket:
-    def __init__(self):
-        self.connected = True
-        self.closed = False
-        self.json_messages: list[dict] = []
-        self.binary_messages: list[bytes] = []
-        self.on_text = None
-        self.on_binary = None
-        self.on_close = None
-        self.close_calls: list[tuple[int, str]] = []
-
-    def set_on_text(self, callback):
-        self.on_text = callback
-
-    def set_on_binary(self, callback):
-        self.on_binary = callback
-
-    def set_on_close(self, callback):
-        self.on_close = callback
-
-    def is_connected(self):
-        return self.connected and not self.closed
-
-    def send_text(self, text):
-        self.json_messages.append(json.loads(text))
-
-    def send_binary(self, data):
-        self.binary_messages.append(bytes(data))
-
-    def close(self, code=1000, reason=""):
-        self.connected = False
-        self.closed = True
-        self.close_calls.append((code, reason))
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def _make_gateway():
-    engine = MagicMock()
-    dave = MagicMock()
-    dave.get_marshalled_key_package.return_value = b"key-package"
-    dave.process_proposals.return_value = b"commit-welcome"
-    dave.process_commit.return_value = (False, False, [101])
-    dave.process_welcome.return_value = [101]
-    dave.get_protocol_version.return_value = 1
-    engine.dave.return_value = dave
-    engine.connect_udp.return_value = ("203.0.113.10", 54321)
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("Connection closed prematurely")
+        buf.extend(chunk)
+    return bytes(buf)
 
-    gateway = VoiceGateway(
-        client=MagicMock(),
-        engine=engine,
-        server_id=111,
-        user_id=555,
-        channel_id=222,
-        session_id="session-1",
-        token="token-1",
-        endpoint="voice.example.test",
+
+def _read_ws_frame(conn: socket.socket) -> tuple[int, bytes]:
+    hdr = _recv_exact(conn, 2)
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", _recv_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", _recv_exact(conn, 8))[0]
+    mask = _recv_exact(conn, 4) if masked else b""
+    payload = bytearray(_recv_exact(conn, length))
+    if masked:
+        for i in range(length):
+            payload[i] ^= mask[i % 4]
+    return opcode, bytes(payload)
+
+
+def _send_ws_frame(conn: socket.socket, opcode: int, payload: bytes) -> None:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack(">Q", n))
+    conn.sendall(bytes(header) + payload)
+
+
+def _send_json_frame(conn: socket.socket, message: dict) -> None:
+    _send_ws_frame(conn, 0x1, json.dumps(message).encode("utf-8"))
+
+
+def _do_server_handshake(conn: socket.socket) -> str:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise EOFError("No HTTP upgrade request")
+        data += chunk
+    lines = data.decode("utf-8", errors="replace").split("\r\n")
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    key = headers["sec-websocket-key"]
+    accept = base64.b64encode(
+        hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    response = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
     )
-    ws = FakeWebSocket()
-    gateway.ws = ws
-    return gateway, ws, engine, dave
+    conn.sendall(response.encode("ascii"))
+    return lines[0]
 
 
-async def test_gateway_hello_sends_identify():
-    gateway, ws, _, _ = _make_gateway()
-
-    await gateway._handle_json({"op": 8, "d": {"heartbeat_interval": 60000}})
-
-    assert len(ws.json_messages) == 1
-    message = ws.json_messages[0]
-    assert message["op"] == 0
-    identify = message["d"]
-    assert identify["server_id"] == "111"
-    assert identify["user_id"] == "555"
-    assert identify["session_id"] == "session-1"
-    assert identify["token"] == "token-1"
-    assert identify["max_dave_protocol_version"] == (
-        discord_ext_voice.dave_max_supported_protocol_version()
+def _generate_self_signed_cert(tmp_path):
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
     )
-
-    await gateway.close()
-
-
-async def test_gateway_ready_selects_encryption_mode_and_reports_udp():
-    gateway, ws, engine, _ = _make_gateway()
-
-    await gateway._handle_json(
-        {
-            "op": 2,
-            "d": {
-                "ssrc": 9001,
-                "ip": "192.0.2.5",
-                "port": 5000,
-                "modes": ["unsupported_mode", "aead_xchacha20_poly1305_rtpsize"],
-            },
-        }
-    )
-
-    assert gateway.ssrc == 9001
-    assert gateway.ip == "192.0.2.5"
-    assert gateway.port == 5000
-    assert gateway.encryption_mode == "aead_xchacha20_poly1305_rtpsize"
-    engine.connect_udp.assert_called_once_with("192.0.2.5", 5000, 9001)
-
-    message = ws.json_messages[-1]
-    assert message["op"] == 1
-    assert message["d"]["protocol"] == "udp"
-    assert message["d"]["data"] == {
-        "address": "203.0.113.10",
-        "port": 54321,
-        "mode": "aead_xchacha20_poly1305_rtpsize",
-    }
+    return cert_path, key_path
 
 
-async def test_gateway_session_description_initializes_dave_session():
-    gateway, ws, engine, dave = _make_gateway()
+def _read_json_until(conn, expected_op: int, binary_frames=None) -> dict:
+    while True:
+        opcode, payload = _read_ws_frame(conn)
+        if opcode == 0x1:
+            message = json.loads(payload.decode("utf-8"))
+            if message.get("op") == expected_op:
+                return message
+            if message.get("op") == 3:
+                continue
+            raise AssertionError(
+                f"Unexpected JSON message while waiting for op {expected_op}: {message!r}"
+            )
+        if opcode == 0x2:
+            if binary_frames is not None:
+                binary_frames.append(payload)
+                continue
+            raise AssertionError(
+                f"Unexpected binary frame while waiting for op {expected_op}"
+            )
+        if opcode == 0x9:
+            _send_ws_frame(conn, 0xA, payload)
+            continue
+        if opcode == 0xA:
+            continue
+        if opcode == 0x8:
+            raise EOFError("WebSocket closed")
+        raise AssertionError(
+            f"Unexpected WebSocket opcode {opcode} while waiting for op {expected_op}"
+        )
+
+
+def _read_binary_frame(conn) -> bytes:
+    while True:
+        opcode, payload = _read_ws_frame(conn)
+        if opcode == 0x2:
+            return payload
+        if opcode == 0x1:
+            message = json.loads(payload.decode("utf-8"))
+            if message.get("op") == 3:
+                continue
+            raise AssertionError(
+                f"Unexpected JSON message while waiting for binary frame: {message!r}"
+            )
+        if opcode == 0x9:
+            _send_ws_frame(conn, 0xA, payload)
+            continue
+        if opcode == 0xA:
+            continue
+        if opcode == 0x8:
+            raise EOFError("WebSocket closed")
+        raise AssertionError(
+            f"Unexpected WebSocket opcode {opcode} while waiting for binary frame"
+        )
+
+
+class _UdpDiscoveryServer:
+    def __init__(self, external_ip: str = "203.0.113.9", external_port: int = 55555):
+        self.external_ip = external_ip
+        self.external_port = external_port
+        self.received: list[bytes] = []
+        self._stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "_UdpDiscoveryServer":
+        self.thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) == 74 and data[0] == 0 and data[1] == 1:
+                self.received.append(data)
+                response = bytearray(74)
+                response[0:2] = b"\x00\x02"
+                response[2:4] = struct.pack(">H", 70)
+                response[4:8] = data[4:8]
+                ip_bytes = self.external_ip.encode("ascii")
+                response[8 : 8 + len(ip_bytes)] = ip_bytes
+                response[72:74] = struct.pack(">H", self.external_port)
+                try:
+                    self.sock.sendto(bytes(response), addr)
+                except OSError:
+                    break
+
+    def close(self) -> None:
+        self._stop.set()
+        with contextlib.suppress(OSError):
+            self.sock.close()
+        self.thread.join(timeout=2.0)
+
+
+def _make_wss_listener(tmp_path):
+    cert_path, key_path = _generate_self_signed_cert(tmp_path)
+    ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen_sock.bind(("127.0.0.1", 0))
+    listen_sock.listen(1)
+    listen_sock.settimeout(5.0)
+    port = listen_sock.getsockname()[1]
+    return cert_path, listen_sock, ssl_ctx, port
+
+
+def _start_wss_server(listen_sock, ssl_ctx, handler, errors: list[BaseException]):
+    def run() -> None:
+        try:
+            raw_conn, _ = listen_sock.accept()
+            raw_conn.settimeout(5.0)
+            with ssl_ctx.wrap_socket(raw_conn, server_side=True) as conn:
+                conn.settimeout(5.0)
+                _do_server_handshake(conn)
+                handler(conn)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def test_native_voice_gateway_full_handshake_loopback(tmp_path):
+    mode = "aead_xchacha20_poly1305_rtpsize"
     secret_key = list(range(32))
+    cert_path, listen_sock, ssl_ctx, ws_port = _make_wss_listener(tmp_path)
+    udp_server = _UdpDiscoveryServer().start()
 
-    await gateway._handle_json(
-        {
-            "op": 4,
-            "d": {
-                "secret_key": secret_key,
-                "mode": "aead_xchacha20_poly1305_rtpsize",
-                "dave_protocol_version": 1,
-            },
-        }
-    )
-
-    engine.set_secret_key.assert_called_once_with(
-        bytes(secret_key), "aead_xchacha20_poly1305_rtpsize"
-    )
-    dave.init_session.assert_called_once_with(1, 222, 555)
-    assert ws.binary_messages == [bytes([26]) + b"key-package"]
-    assert gateway.dave_protocol_version == 1
-    assert gateway.ready is True
-    assert gateway.ready_event.is_set()
-
-
-async def test_gateway_session_description_without_dave_uses_passthrough():
-    gateway, _, engine, dave = _make_gateway()
-    secret_key = list(range(32))
-
-    await gateway._handle_json(
-        {
-            "op": 4,
-            "d": {
-                "secret_key": secret_key,
-                "mode": "aead_xchacha20_poly1305_rtpsize",
-                "dave_protocol_version": 0,
-            },
-        }
-    )
-
-    engine.set_secret_key.assert_called_once_with(
-        bytes(secret_key), "aead_xchacha20_poly1305_rtpsize"
-    )
-    dave.set_passthrough_mode.assert_called_once_with(True)
-    dave.init_session.assert_not_called()
-    assert gateway.dave_protocol_version == 0
-    assert gateway.ready is True
-
-
-async def test_gateway_speaking_and_client_connect_disconnect():
-    gateway, ws, engine, dave = _make_gateway()
-
-    await gateway.send_speaking(True, 9001)
-    assert ws.json_messages[-1] == {
-        "op": 5,
-        "d": {"speaking": 1, "delay": 0, "ssrc": 9001},
+    events = {
+        name: threading.Event()
+        for name in (
+            "identify",
+            "select_protocol",
+            "key_package",
+            "transition_ack",
+            "op22_sent",
+            "speaking",
+        )
     }
-    await gateway.send_speaking(False, 9001)
-    assert ws.json_messages[-1]["d"]["speaking"] == 0
+    allow_execute = threading.Event()
+    finish = threading.Event()
+    received: dict[str, object] = {}
+    server_errors: list[BaseException] = []
 
-    await gateway._handle_json({"op": 5, "d": {"ssrc": 9001, "user_id": 101}})
-    engine.register_ssrc.assert_called_once_with(9001, 101)
+    def handler(conn) -> None:
+        try:
+            _send_json_frame(conn, {"op": 8, "d": {"heartbeat_interval": 1000}})
 
-    await gateway._handle_json({"op": 11, "d": {"user_ids": ["101", "102"]}})
-    assert gateway._recognized_users == {101, 102}
-    dave.add_recognized_user.assert_any_call(101)
-    dave.add_recognized_user.assert_any_call(102)
-    assert dave.add_recognized_user.call_count == 2
+            identify = _read_json_until(conn, 0)
+            received["identify"] = identify
+            events["identify"].set()
 
-    await gateway._handle_json({"op": 13, "d": {"user_id": 101}})
-    assert gateway._recognized_users == {102}
-    dave.remove_recognized_user.assert_called_once_with(101)
-    dave.remove_decryptor.assert_called_once_with(101)
-    engine.unregister_user.assert_called_once_with(101)
+            _send_json_frame(
+                conn,
+                {
+                    "op": 2,
+                    "d": {
+                        "ssrc": 9001,
+                        "ip": "127.0.0.1",
+                        "port": udp_server.port,
+                        "modes": [mode],
+                    },
+                },
+            )
+
+            select_protocol = _read_json_until(conn, 1)
+            received["select_protocol"] = select_protocol
+            events["select_protocol"].set()
+
+            _send_json_frame(
+                conn,
+                {
+                    "op": 4,
+                    "d": {
+                        "secret_key": secret_key,
+                        "mode": mode,
+                        "dave_protocol_version": 1,
+                    },
+                },
+            )
+
+            key_package = _read_binary_frame(conn)
+            received["key_package"] = key_package
+            events["key_package"].set()
+
+            _send_json_frame(conn, {"op": 11, "d": {"user_ids": ["101", "102"]}})
+            _send_json_frame(conn, {"op": 5, "d": {"ssrc": 9002, "user_id": "101"}})
+            _send_json_frame(
+                conn,
+                {"op": 21, "d": {"transition_id": 42, "protocol_version": 0}},
+            )
+
+            transition_ack = _read_json_until(conn, 23)
+            received["transition_ack"] = transition_ack
+            events["transition_ack"].set()
+
+            if not allow_execute.wait(timeout=5.0):
+                raise TimeoutError("Timed out waiting to execute DAVE transition")
+            _send_json_frame(conn, {"op": 22, "d": {"transition_id": 42}})
+            events["op22_sent"].set()
+
+            speaking = _read_json_until(conn, 5)
+            received["speaking"] = speaking
+            events["speaking"].set()
+            finish.wait(timeout=5.0)
+        finally:
+            for event in events.values():
+                event.set()
+
+    server_thread = _start_wss_server(listen_sock, ssl_ctx, handler, server_errors)
+
+    def wait_event(name: str, timeout: float = 3.0) -> None:
+        assert events[name].wait(timeout), f"Timed out waiting for {name}"
+        if server_errors:
+            raise AssertionError(
+                f"Loopback WSS server failed: {server_errors[0]!r}"
+            ) from server_errors[0]
+
+    engine = _native.VoiceEngine()
+    gateway = None
+    try:
+        gateway = VoiceGateway(
+            engine,
+            111,
+            555,
+            222,
+            "session-1",
+            "token-1",
+            f"wss://127.0.0.1:{ws_port}",
+            True,
+            str(cert_path),
+        )
+        gateway.connect()
+        gateway.wait_ready(5.0)
+
+        assert gateway.ready is True
+        assert gateway.ssrc == 9001
+        assert gateway.dave_protocol_version == 1
+        assert gateway.encryption_mode == mode
+
+        wait_event("identify")
+        identify = received["identify"]
+        assert identify["op"] == 0
+        assert identify["d"] == {
+            "server_id": "111",
+            "user_id": "555",
+            "session_id": "session-1",
+            "token": "token-1",
+            "max_dave_protocol_version": (
+                discord_ext_voice.dave_max_supported_protocol_version()
+            ),
+        }
+        assert identify["d"]["max_dave_protocol_version"] >= 1
+
+        wait_event("select_protocol")
+        assert received["select_protocol"] == {
+            "op": 1,
+            "d": {
+                "protocol": "udp",
+                "data": {
+                    "address": "203.0.113.9",
+                    "port": 55555,
+                    "mode": mode,
+                },
+            },
+        }
+        assert udp_server.received
+        assert len(udp_server.received[0]) == 74
+        assert struct.unpack(">I", udp_server.received[0][4:8])[0] == 9001
+
+        wait_event("key_package")
+        key_package = received["key_package"]
+        assert key_package[0] == 26
+        assert len(key_package) > 1
+
+        wait_event("transition_ack")
+        assert received["transition_ack"] == {
+            "op": 23,
+            "d": {"transition_id": 42},
+        }
+
+        engine.dave().set_passthrough_mode(False)
+        assert engine.dave().is_passthrough_mode() is False
+        allow_execute.set()
+        wait_event("op22_sent")
+        assert _wait_for(lambda: engine.dave().is_passthrough_mode() is True)
+        assert engine.dave().is_passthrough_mode() is True
+
+        gateway.send_speaking(True)
+        wait_event("speaking")
+        assert received["speaking"] == {
+            "op": 5,
+            "d": {"speaking": 1, "delay": 0, "ssrc": 9001},
+        }
+
+        gateway.close()
+        assert gateway.closed is True
+    finally:
+        finish.set()
+        allow_execute.set()
+        if gateway is not None:
+            with contextlib.suppress(Exception):
+                gateway.close()
+        with contextlib.suppress(Exception):
+            engine.disconnect()
+        udp_server.close()
+        with contextlib.suppress(OSError):
+            listen_sock.close()
+        server_thread.join(timeout=3.0)
 
 
-async def test_gateway_prepare_and_execute_transition():
-    gateway, ws, _, dave = _make_gateway()
-    gateway.ssrc = 9001
+def test_native_voice_gateway_session_description_without_dave(tmp_path):
+    mode = "aead_xchacha20_poly1305_rtpsize"
+    secret_key = list(range(32))
+    cert_path, listen_sock, ssl_ctx, ws_port = _make_wss_listener(tmp_path)
+    udp_server = _UdpDiscoveryServer().start()
 
-    await gateway._handle_json({"op": 11, "d": {"user_ids": [101, 102]}})
-    await gateway._handle_json(
-        {"op": 21, "d": {"transition_id": 42, "protocol_version": 1}}
-    )
+    events = {
+        name: threading.Event()
+        for name in ("speaking",)
+    }
+    finish = threading.Event()
+    received: dict[str, object] = {}
+    binary_frames: list[bytes] = []
+    server_errors: list[BaseException] = []
 
-    assert gateway._pending_transitions == {42: 1}
-    assert ws.json_messages[-1] == {"op": 23, "d": {"transition_id": 42}}
+    def handler(conn) -> None:
+        try:
+            _send_json_frame(conn, {"op": 8, "d": {"heartbeat_interval": 1000}})
+            _read_json_until(conn, 0)
 
-    await gateway._handle_json({"op": 22, "d": {"transition_id": 42}})
+            _send_json_frame(
+                conn,
+                {
+                    "op": 2,
+                    "d": {
+                        "ssrc": 9001,
+                        "ip": "127.0.0.1",
+                        "port": udp_server.port,
+                        "modes": [mode],
+                    },
+                },
+            )
+            _read_json_until(conn, 1)
 
-    assert gateway._pending_transitions == {}
-    dave.setup_encryptor.assert_called_once_with(555, 9001)
-    dave.setup_decryptor.assert_any_call(101)
-    dave.setup_decryptor.assert_any_call(102)
-    assert dave.setup_decryptor.call_count == 2
-    dave.set_passthrough_mode.assert_called_once_with(False)
+            _send_json_frame(
+                conn,
+                {
+                    "op": 4,
+                    "d": {
+                        "secret_key": secret_key,
+                        "mode": mode,
+                        "dave_protocol_version": 0,
+                    },
+                },
+            )
 
+            speaking = _read_json_until(conn, 5, binary_frames=binary_frames)
+            received["speaking"] = speaking
+            events["speaking"].set()
+            finish.wait(timeout=5.0)
+        finally:
+            for event in events.values():
+                event.set()
 
-async def test_gateway_prepare_epoch_reinitializes_dave():
-    gateway, ws, _, dave = _make_gateway()
+    server_thread = _start_wss_server(listen_sock, ssl_ctx, handler, server_errors)
 
-    await gateway._handle_json(
-        {"op": 24, "d": {"epoch": 1, "protocol_version": 1}}
-    )
+    def wait_event(name: str, timeout: float = 3.0) -> None:
+        assert events[name].wait(timeout), f"Timed out waiting for {name}"
+        if server_errors:
+            raise AssertionError(
+                f"Loopback WSS server failed: {server_errors[0]!r}"
+            ) from server_errors[0]
 
-    dave.init_session.assert_called_once_with(1, 222, 555)
-    assert ws.binary_messages == [bytes([26]) + b"key-package"]
-    assert gateway.dave_protocol_version == 1
+    engine = _native.VoiceEngine()
+    engine.dave().set_passthrough_mode(False)
+    gateway = None
+    try:
+        gateway = VoiceGateway(
+            engine,
+            111,
+            555,
+            222,
+            "session-1",
+            "token-1",
+            f"wss://127.0.0.1:{ws_port}",
+            True,
+            str(cert_path),
+        )
+        gateway.connect()
+        gateway.wait_ready(5.0)
 
+        assert gateway.ready is True
+        assert gateway.ssrc == 9001
+        assert gateway.encryption_mode == mode
+        assert gateway.dave_protocol_version == 0
+        assert engine.dave().is_passthrough_mode() is True
 
-async def test_gateway_binary_external_sender_and_proposals():
-    gateway, ws, _, dave = _make_gateway()
+        gateway.send_speaking(True)
+        wait_event("speaking")
+        assert received["speaking"] == {
+            "op": 5,
+            "d": {"speaking": 1, "delay": 0, "ssrc": 9001},
+        }
+        assert binary_frames == []
 
-    frame = struct.pack(">H", 7) + bytes([25]) + b"external-sender"
-    await gateway._handle_binary_frame(frame)
-    assert gateway.seq == 7
-    dave.set_external_sender.assert_called_once_with(b"external-sender")
-
-    frame = struct.pack(">H", 8) + bytes([27]) + b"proposals"
-    await gateway._handle_binary_frame(frame)
-    assert gateway.seq == 8
-    dave.process_proposals.assert_called_once_with(b"proposals")
-    assert ws.binary_messages[-1] == bytes([28]) + b"commit-welcome"
-
-
-async def test_gateway_binary_announce_commit_transition():
-    gateway, ws, _, dave = _make_gateway()
-
-    payload = struct.pack(">H", 9) + b"commit-bytes"
-    frame = struct.pack(">H", 1) + bytes([29]) + payload
-    await gateway._handle_binary_frame(frame)
-
-    dave.process_commit.assert_called_once_with(b"commit-bytes")
-    assert gateway._pending_transitions == {9: 1}
-    assert ws.json_messages[-1] == {"op": 23, "d": {"transition_id": 9}}
-
-
-async def test_gateway_binary_welcome():
-    gateway, ws, _, dave = _make_gateway()
-
-    payload = struct.pack(">H", 10) + b"welcome-bytes"
-    frame = struct.pack(">H", 2) + bytes([30]) + payload
-    await gateway._handle_binary_frame(frame)
-
-    dave.process_welcome.assert_called_once_with(b"welcome-bytes")
-    assert gateway._pending_transitions == {10: 1}
-    assert ws.json_messages[-1] == {"op": 23, "d": {"transition_id": 10}}
+        gateway.close()
+        assert gateway.closed is True
+    finally:
+        finish.set()
+        if gateway is not None:
+            with contextlib.suppress(Exception):
+                gateway.close()
+        with contextlib.suppress(Exception):
+            engine.disconnect()
+        udp_server.close()
+        with contextlib.suppress(OSError):
+            listen_sock.close()
+        server_thread.join(timeout=3.0)
 
 
 # ---------------------------------------------------------------------------
