@@ -121,9 +121,13 @@ void VoiceWebSocket::connect(const std::string& host,
                             "discord-ext-voice/0.1.0");
                 }));
             ws.read_message_max(0);
-            ws.handshake(host_header, target, ec);
+            boost::beast::websocket::response_type res;
+            ws.handshake(res, host_header, target, ec);
             if (ec) {
-                throw std::runtime_error("WebSocket handshake failed: " + ec.message());
+                throw std::runtime_error(
+                    "WebSocket handshake failed: " + ec.message() +
+                    " (HTTP " + std::to_string(res.result_int()) + " " +
+                    std::string(res.reason()) + ")");
             }
         } else {
             auto& ws = *ws_plain_;
@@ -136,9 +140,13 @@ void VoiceWebSocket::connect(const std::string& host,
                             "discord-ext-voice/0.1.0");
                 }));
             ws.read_message_max(0);
-            ws.handshake(host_header, target, ec);
+            boost::beast::websocket::response_type res;
+            ws.handshake(res, host_header, target, ec);
             if (ec) {
-                throw std::runtime_error("WebSocket handshake failed: " + ec.message());
+                throw std::runtime_error(
+                    "WebSocket handshake failed: " + ec.message() +
+                    " (HTTP " + std::to_string(res.result_int()) + " " +
+                    std::string(res.reason()) + ")");
             }
         }
 

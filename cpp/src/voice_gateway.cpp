@@ -13,6 +13,7 @@ namespace {
 struct EndpointParts {
     std::string host;
     std::string port;
+    std::string target;
     bool use_ssl = true;
 };
 
@@ -39,14 +40,24 @@ EndpointParts parse_endpoint(const std::string& raw_endpoint) {
         remaining.erase(0, 7);
     }
 
+    std::string base_path;
     const auto slash = remaining.find('/');
     if (slash != std::string::npos) {
+        base_path = remaining.substr(slash);
         remaining.erase(slash);
+        const auto query = base_path.find('?');
+        if (query != std::string::npos) {
+            base_path.erase(query);
+        }
+        while (!base_path.empty() && base_path.back() == '/') {
+            base_path.pop_back();
+        }
     }
 
     EndpointParts result;
     result.use_ssl = use_ssl;
     result.port = std::to_string(default_port);
+    result.target = base_path.empty() ? "/?v=8" : (base_path + "/?v=8");
 
     if (remaining.empty()) {
         throw std::runtime_error("Invalid voice gateway endpoint: " + raw_endpoint);
@@ -211,7 +222,7 @@ void VoiceGateway::connect() {
     worker_thread_ = std::thread([this] { worker_loop(); });
 
     try {
-        ws_.connect(endpoint.host, endpoint.port, "/?v=8", endpoint.use_ssl,
+        ws_.connect(endpoint.host, endpoint.port, endpoint.target, endpoint.use_ssl,
                     verify_ssl_, ca_file_);
     } catch (const std::exception& ex) {
         {
