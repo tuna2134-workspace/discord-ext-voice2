@@ -10,6 +10,7 @@ find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 find_package(Boost REQUIRED CONFIG)
+find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET libavformat)
@@ -44,6 +45,7 @@ set(CPP_SOURCES
     cpp/src/audio_decoder.cpp
     cpp/src/audio_recorder.cpp
     cpp/src/voice_engine.cpp
+    cpp/src/voice_websocket.cpp
     cpp/src/bindings.cpp
 )
 
@@ -56,6 +58,8 @@ target_include_directories(_native PRIVATE
 
 target_link_libraries(_native PRIVATE
     Boost::headers
+    OpenSSL::SSL
+    OpenSSL::Crypto
     Threads::Threads
     PkgConfig::AVFORMAT
     PkgConfig::AVCODEC

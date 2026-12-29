@@ -19,6 +19,7 @@
 #include "discord_ext_voice/audio_decoder.hpp"
 #include "discord_ext_voice/audio_recorder.hpp"
 #include "discord_ext_voice/voice_engine.hpp"
+#include "discord_ext_voice/voice_websocket.hpp"
 
 namespace py = pybind11;
 using namespace discord_ext_voice;
@@ -139,6 +140,60 @@ VoiceEngine::SpeakingCallback make_speaking_callback(
         py::gil_scoped_acquire gil;
         try {
             (*fn)(py::bool_(speaking));
+        } catch (py::error_already_set& e) {
+            e.discard_as_unraisable(__func__);
+        }
+    };
+}
+
+VoiceWebSocket::TextCallback make_text_callback(
+    const std::shared_ptr<py::function>& fn) {
+    if (!fn) {
+        return {};
+    }
+    return [fn](std::string text) {
+        if (!Py_IsInitialized()) {
+            return;
+        }
+        py::gil_scoped_acquire gil;
+        try {
+            (*fn)(py::str(text));
+        } catch (py::error_already_set& e) {
+            e.discard_as_unraisable(__func__);
+        }
+    };
+}
+
+VoiceWebSocket::BinaryCallback make_binary_callback(
+    const std::shared_ptr<py::function>& fn) {
+    if (!fn) {
+        return {};
+    }
+    return [fn](std::vector<uint8_t> data) {
+        if (!Py_IsInitialized()) {
+            return;
+        }
+        py::gil_scoped_acquire gil;
+        try {
+            (*fn)(vector_to_bytes(data));
+        } catch (py::error_already_set& e) {
+            e.discard_as_unraisable(__func__);
+        }
+    };
+}
+
+VoiceWebSocket::CloseCallback make_close_callback(
+    const std::shared_ptr<py::function>& fn) {
+    if (!fn) {
+        return {};
+    }
+    return [fn](int code, std::string reason) {
+        if (!Py_IsInitialized()) {
+            return;
+        }
+        py::gil_scoped_acquire gil;
+        try {
+            (*fn)(py::int_(code), py::str(reason));
         } catch (py::error_already_set& e) {
             e.discard_as_unraisable(__func__);
         }
@@ -627,4 +682,62 @@ PYBIND11_MODULE(_native, m) {
                  result["decrypt_errors"] = stats.decrypt_errors;
                  return result;
              });
+
+    py::class_<VoiceWebSocket>(m, "VoiceWebSocket")
+        .def(py::init<>())
+        .def("set_on_text",
+             [](VoiceWebSocket& self,
+                const std::optional<py::function>& callback) {
+                 auto fn = wrap_optional_function(callback);
+                 self.set_on_text(make_text_callback(fn));
+             },
+             py::arg("callback") = py::none())
+        .def("set_on_binary",
+             [](VoiceWebSocket& self,
+                const std::optional<py::function>& callback) {
+                 auto fn = wrap_optional_function(callback);
+                 self.set_on_binary(make_binary_callback(fn));
+             },
+             py::arg("callback") = py::none())
+        .def("set_on_close",
+             [](VoiceWebSocket& self,
+                const std::optional<py::function>& callback) {
+                 auto fn = wrap_optional_function(callback);
+                 self.set_on_close(make_close_callback(fn));
+             },
+             py::arg("callback") = py::none())
+        .def("connect",
+             [](VoiceWebSocket& self, const std::string& host,
+                const std::string& port, const std::string& target,
+                bool use_ssl, bool verify_ssl, const std::string& ca_file) {
+                 py::gil_scoped_release release;
+                 self.connect(host, port, target, use_ssl, verify_ssl, ca_file);
+             },
+             py::arg("host"), py::arg("port") = "443",
+             py::arg("target") = "/?v=8", py::arg("use_ssl") = true,
+             py::arg("verify_ssl") = true, py::arg("ca_file") = "")
+        .def("send_text",
+             [](VoiceWebSocket& self, const std::string& text) {
+                 py::gil_scoped_release release;
+                 self.send_text(text);
+             },
+             py::arg("text"))
+        .def("send_binary",
+             [](VoiceWebSocket& self, py::bytes data) {
+                 std::vector<uint8_t> input = bytes_to_vector(data);
+                 py::gil_scoped_release release;
+                 self.send_binary(input);
+             },
+             py::arg("data"))
+        .def("close",
+             [](VoiceWebSocket& self, uint16_t code,
+                const std::string& reason) {
+                 self.set_on_text(nullptr);
+                 self.set_on_binary(nullptr);
+                 self.set_on_close(nullptr);
+                 py::gil_scoped_release release;
+                 self.close(code, reason);
+             },
+             py::arg("code") = 1000, py::arg("reason") = "")
+        .def("is_connected", &VoiceWebSocket::is_connected);
 }

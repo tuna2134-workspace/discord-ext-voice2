@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import struct
 import time
 from typing import TYPE_CHECKING, Any, Optional
-
-import aiohttp
 
 from . import _native
 
@@ -44,6 +43,37 @@ OP_DAVE_MLS_WELCOME = 30
 OP_DAVE_MLS_INVALID_COMMIT_WELCOME = 31
 
 
+def _parse_endpoint(endpoint: str) -> tuple[str, str, bool]:
+    """Parse a voice gateway endpoint into ``(host, port, use_ssl)``."""
+    raw = endpoint.strip()
+    use_ssl = True
+    if raw.startswith("wss://"):
+        raw = raw[len("wss://") :]
+    elif raw.startswith("ws://"):
+        raw = raw[len("ws://") :]
+        use_ssl = False
+    elif raw.startswith("https://"):
+        raw = raw[len("https://") :]
+
+    # Strip any path, query, or trailing slash.
+    raw = raw.split("/", 1)[0].split("?", 1)[0]
+    default_port = "443" if use_ssl else "80"
+
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end != -1:
+            host = raw[1:end]
+            remainder = raw[end + 1 :]
+            port = remainder[1:] if remainder.startswith(":") else default_port
+            return host, port or default_port, use_ssl
+
+    if raw.count(":") == 1:
+        host, port = raw.rsplit(":", 1)
+        return host, port or default_port, use_ssl
+
+    return raw, default_port, use_ssl
+
+
 class VoiceGateway:
     """Client for the Discord Voice Gateway (v8) including DAVE opcodes."""
 
@@ -67,8 +97,7 @@ class VoiceGateway:
         self.token = token
         self.endpoint = endpoint
 
-        self.ws: Optional[aiohttp.ClientWebSocketResponse] = None
-        self.session: Optional[aiohttp.ClientSession] = None
+        self.ws: Optional[_native.VoiceWebSocket] = None
         self.seq: int = -1
         self.ssrc: int = 0
         self.ip: str = ""
@@ -88,6 +117,7 @@ class VoiceGateway:
         self._last_heartbeat_sent: Optional[float] = None
         self._latency: float = 0.0
         self._send_lock = asyncio.Lock()
+        self._incoming_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self._closed = False
         self._close_started = False
         self._error: Optional[BaseException] = None
@@ -100,7 +130,7 @@ class VoiceGateway:
         if self._closed:
             return True
         ws = self.ws
-        return ws is None or ws.closed
+        return ws is None or not ws.is_connected()
 
     @property
     def latency(self) -> float:
@@ -112,7 +142,7 @@ class VoiceGateway:
     # ------------------------------------------------------------------
     async def connect(self) -> None:
         """Open the WebSocket connection and start the receive loop."""
-        if self.ws is not None and not self.ws.closed:
+        if self.ws is not None and self.ws.is_connected():
             return
         self._closed = False
         self._close_started = False
@@ -120,15 +150,45 @@ class VoiceGateway:
         self.ready = False
         self.ready_event = asyncio.Event()
 
-        endpoint = self.endpoint.removeprefix("wss://").removeprefix("https://").rstrip("/")
-        url = f"wss://{endpoint}/?v=8"
-        self.session = aiohttp.ClientSession()
+        host, port, use_ssl = _parse_endpoint(self.endpoint)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self._incoming_queue = queue
+
+        def enqueue(item: tuple[str, Any]) -> None:
+            if loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        def on_text(message: str) -> None:
+            enqueue(("text", message))
+
+        def on_binary(data: bytes) -> None:
+            enqueue(("binary", data))
+
+        def on_close(code: int, reason: str) -> None:
+            enqueue(("close", (int(code), str(reason))))
+
+        ws = _native.VoiceWebSocket()
+        self.ws = ws
+        ws.set_on_text(on_text)
+        ws.set_on_binary(on_binary)
+        ws.set_on_close(on_close)
         try:
-            self.ws = await self.session.ws_connect(url, max_msg_size=0)
+            await loop.run_in_executor(
+                None, ws.connect, host, port, "/?v=8", use_ssl, True, ""
+            )
         except BaseException:
             with contextlib.suppress(Exception):
-                await self.session.close()
-            self.session = None
+                ws.set_on_text(None)
+            with contextlib.suppress(Exception):
+                ws.set_on_binary(None)
+            with contextlib.suppress(Exception):
+                ws.set_on_close(None)
+            self.ws = None
             raise
         self._receive_task = asyncio.create_task(
             self._receive_loop(), name="discord-ext-voice-receive"
@@ -164,15 +224,16 @@ class VoiceGateway:
 
         ws = self.ws
         self.ws = None
-        if ws is not None and not ws.closed:
+        if ws is not None:
             with contextlib.suppress(Exception):
-                await ws.close()
-
-        session = self.session
-        self.session = None
-        if session is not None and not session.closed:
+                ws.set_on_text(None)
             with contextlib.suppress(Exception):
-                await session.close()
+                ws.set_on_binary(None)
+            with contextlib.suppress(Exception):
+                ws.set_on_close(None)
+            loop = asyncio.get_running_loop()
+            with contextlib.suppress(Exception):
+                await loop.run_in_executor(None, ws.close)
 
         if not self.ready_event.is_set():
             self.ready_event.set()
@@ -182,18 +243,18 @@ class VoiceGateway:
     # ------------------------------------------------------------------
     async def _send_json(self, payload: dict[str, Any]) -> None:
         ws = self.ws
-        if ws is None or ws.closed:
+        if ws is None or not ws.is_connected():
             raise ConnectionError("Voice gateway WebSocket is not connected")
         async with self._send_lock:
-            await ws.send_json(payload)
+            ws.send_text(json.dumps(payload))
 
     async def _send_binary(self, opcode: int, payload: bytes = b"") -> None:
         ws = self.ws
-        if ws is None or ws.closed:
+        if ws is None or not ws.is_connected():
             raise ConnectionError("Voice gateway WebSocket is not connected")
         data = bytes((opcode & 0xFF,)) + bytes(payload)
         async with self._send_lock:
-            await ws.send_bytes(data)
+            ws.send_binary(data)
 
     async def send_speaking(self, speaking: bool, ssrc: int) -> None:
         """Send an Op 5 SPEAKING update for the given SSRC."""
@@ -212,27 +273,27 @@ class VoiceGateway:
     # Receive / heartbeat loops
     # ------------------------------------------------------------------
     async def _receive_loop(self) -> None:
-        ws = self.ws
-        if ws is None:
-            return
         try:
-            async for message in ws:
-                if message.type == aiohttp.WSMsgType.TEXT:
-                    await self._handle_json(message.json())
-                elif message.type == aiohttp.WSMsgType.BINARY:
-                    await self._handle_binary_frame(message.data)
-                elif message.type == aiohttp.WSMsgType.ERROR:
-                    error = ws.exception() or ConnectionError("Voice gateway WebSocket error")
-                    self._error = error
-                    break
-                elif message.type in (
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSING,
-                    aiohttp.WSMsgType.CLOSED,
-                ):
+            while True:
+                kind, payload = await self._incoming_queue.get()
+                if kind == "text":
+                    await self._handle_json(json.loads(payload))
+                elif kind == "binary":
+                    await self._handle_binary_frame(payload)
+                elif kind == "close":
+                    code, reason = payload
+                    logger.debug(
+                        "Voice gateway WebSocket closed (code=%s, reason=%s)",
+                        code,
+                        reason,
+                    )
                     if self._error is None:
-                        self._error = ConnectionError("Voice gateway WebSocket closed")
+                        self._error = ConnectionError(
+                            "Voice gateway WebSocket closed"
+                        )
                     break
+                else:
+                    logger.debug("Ignoring unknown voice gateway frame %r", kind)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

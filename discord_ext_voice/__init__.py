@@ -18,6 +18,8 @@ from .sinks import (
 )
 from .sources import AudioSource, FileSource, PCMSource, URLSource
 
+VoiceWebSocket = _native.VoiceWebSocket
+
 __version__ = "0.1.0"
 
 
@@ -44,6 +46,7 @@ __all__ = [
     "PerUserWaveSink",
     "URLSource",
     "VoiceGateway",
+    "VoiceWebSocket",
     "dave_max_supported_protocol_version",
     "supported_encryption_modes",
 ]

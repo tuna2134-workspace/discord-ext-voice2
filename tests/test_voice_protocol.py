@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 import types
 from types import SimpleNamespace
@@ -334,18 +335,37 @@ async def test_native_voice_client_playback_controls_and_recording(voice_env):
 
 class FakeWebSocket:
     def __init__(self):
+        self.connected = True
         self.closed = False
         self.json_messages: list[dict] = []
         self.binary_messages: list[bytes] = []
+        self.on_text = None
+        self.on_binary = None
+        self.on_close = None
+        self.close_calls: list[tuple[int, str]] = []
 
-    async def send_json(self, payload):
-        self.json_messages.append(payload)
+    def set_on_text(self, callback):
+        self.on_text = callback
 
-    async def send_bytes(self, data):
+    def set_on_binary(self, callback):
+        self.on_binary = callback
+
+    def set_on_close(self, callback):
+        self.on_close = callback
+
+    def is_connected(self):
+        return self.connected and not self.closed
+
+    def send_text(self, text):
+        self.json_messages.append(json.loads(text))
+
+    def send_binary(self, data):
         self.binary_messages.append(bytes(data))
 
-    async def close(self):
+    def close(self, code=1000, reason=""):
+        self.connected = False
         self.closed = True
+        self.close_calls.append((code, reason))
 
 
 def _make_gateway():

@@ -1,9 +1,11 @@
 # discord-ext-voice
 
-Pybind11 + FFmpeg (`libavformat`/`libavcodec`/`libavutil`/`libswresample`) + Boost.Asio + libsodium + libopus + `libdave` (Discord DAVE E2EE) で構築された、`discord.py` (`discord.VoiceProtocol`) 向けの C++ 音声再生・録音ライブラリです。
+Pybind11 + FFmpeg (`libavformat`/`libavcodec`/`libavutil`/`libswresample`) + Boost (Asio / Beast) + OpenSSL (`libssl`/`libcrypto`) + libsodium + libopus + `libdave` (Discord DAVE E2EE) で構築された、`discord.py` (`discord.VoiceProtocol`) 向けの C++ 音声再生・録音ライブラリです。
 
 ## 主な特徴
 
+- **ネイティブ WebSocket (Boost.Beast + OpenSSL `libssl`)**:
+  - `aiohttp` に依存せず、C++ 側で TLS (SNI・証明書検証) / WebSocket ハンドシェイクおよび非同期テキスト・バイナリ送受信キューを実装
 - **Discord Voice Gateway v8 + DAVE (E2EE) 対応**: Discord 公式 C++ ライブラリ `libdave` を統合し、MLS ハンドシェイク（Op 21–31）および音声フレームの E2EE 暗号化・復号に対応。
 - **ネイティブ UDP トランスポート (Boost.Asio + libsodium)**:
   - Discord 74-byte IP Discovery
